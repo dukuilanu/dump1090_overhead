@@ -14,10 +14,12 @@ DUMP1090_URL = "http://localhost/aircraft.json"
 VR_URL = "http://localhost:8083/VirtualRadar/aircraftlist.json"
 AEROAPI_URL = "https://aeroapi.flightaware.com/aeroapi"
 
-MQTT_BROKER = "homeassistant URL here"
+MQTT_BROKER = "home assistant url goes here"
 MQTT_PORT = 1883
 MQTT_TOPIC = "aircraft/overhead"
 MQTT_CLIENT_ID = "dump1090_overhead_notifier"
+MQTT_USER = "user"
+MQTT_PASSWORD = "password"
 
 POLL_INTERVAL = 5
 
@@ -28,6 +30,10 @@ def fetch_op(dump_flight):
         vr_list = data_vr.get("acList", [])
         for vr_flight in vr_list:
             if vr_flight.get("Call") == dump_flight:
+                if vr_flight.get("Mil") == "true":
+                    return "Military"
+                if vr_flight.get("IsCharterFlight") == "true":
+                    return "Charter"
                 return vr_flight.get("Op", "Unknown").strip()
         return "Unknown"
     else:
@@ -35,14 +41,14 @@ def fetch_op(dump_flight):
         return "Unknown"
 
 def fetch_aeroapi(op_flight):
-    print("Paid API call!")
+    print(f"Paid API call!")
     end_time = datetime.now(timezone.utc)
     start_time = end_time - timedelta(hours=6)
     start_str = start_time.strftime("%Y-%m-%dT%H:%M:%SZ")
     end_str = end_time.strftime("%Y-%m-%dT%H:%M:%SZ")
     full_url = f"{AEROAPI_URL}/flights/{op_flight}?start={start_str}&end={end_str}"
     print(f"{full_url}")
-    aeroapi_headers = {"x-apikey": "flightaware api key goes here"}
+    aeroapi_headers = {"x-apikey": "aeroapi key goes here"}
     response_aeroapi = requests.get(full_url, headers=aeroapi_headers)
     if response_aeroapi.status_code == 200:
         data_aeroapi = response_aeroapi.json()
@@ -76,7 +82,7 @@ def main():
     # Setup MQTT Client
     client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION1, MQTT_CLIENT_ID)
     client.on_connect = on_connect
-    client.username_pw_set("mqttuser", "mqtt password goes here")
+    client.username_pw_set(MQTT_USER, MQTT_PASSWORD)
     
     client.connect(MQTT_BROKER, MQTT_PORT, 60)
     client.loop_start()
@@ -115,7 +121,7 @@ def main():
                                 # Send payload if it's a newly entered aircraft
                                 if hex_id not in active_alerts:
                                     op = fetch_op(flight).strip()
-                                    if op not in ("Private", "Unknown"):
+                                    if op not in ("Private", "Unknown", "Military", "Charter"):
                                         aeroapi_dest, aeroapi_origin = fetch_aeroapi(flight)
                                     else:
                                         aeroapi_dest = "Unknown"
