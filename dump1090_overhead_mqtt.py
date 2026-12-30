@@ -3,53 +3,58 @@ import requests
 import json
 import math
 import paho.mqtt.client as mqtt
+from datetime import datetime, timedelta, timezone
 
-# vars
-HOME_LAT = 41.83221
-HOME_LON = -72.7511054
+HOME_LAT = <00.0000000>
+HOME_LON = <-00.0000000>
 MAX_DISTANCE_MILES = 2
 
 # dump1090-fa git repo that will work for this: https://github.com/flightaware/dump1090.git
 DUMP1090_URL = "http://localhost/aircraft.json"
 VR_URL = "http://localhost:8083/VirtualRadar/aircraftlist.json"
+AEROAPI_URL = "https://aeroapi.flightaware.com/aeroapi"
 
-# MQTT Broker Details
-MQTT_BROKER = "homeassistant.iot"
+MQTT_BROKER = "homeassistant URL here"
 MQTT_PORT = 1883
 MQTT_TOPIC = "aircraft/overhead"
 MQTT_CLIENT_ID = "dump1090_overhead_notifier"
-MQTT_USER = "mqttuser"
-MQTT_PASS = 'xxxxx'
 
-
-# Polling Interval (in seconds)
 POLL_INTERVAL = 5
 
-# Getting a useful string for airports can be difficult:
-def get_airport(air_string):
-    if ',' not in air_string:
-        #print(f"returning string, no commas")
-        return air_string
-    parts = air_string.rsplit(',')
-    if parts[1].strip() != "United States":
-        return parts[1].strip()
-    if len(parts) == 3:
-        #print(f"3 commas")
-        output = parts[-2]
-        output = output.strip()
-        #print(output)
-        return output
-    elif len(parts) == 2:
-        #print(f"2 commas")
-        parts2 = parts[-2].split()
-        if len(parts2) == 2:
-            output = parts2[1].strip()
-        else:
-            output = parts2[0].strip()
-        #print(output)
-        return output
+def fetch_op(dump_flight):
+    response_vr = requests.get(VR_URL)
+    if response_vr.status_code == 200:
+        data_vr = response_vr.json()
+        vr_list = data_vr.get("acList", [])
+        for vr_flight in vr_list:
+            if vr_flight.get("Call") == dump_flight:
+                return vr_flight.get("Op", "Unknown").strip()
+        return "Unknown"
+    else:
+        print(f"Failed to fetch VirtualRadar JSON.")
+        return "Unknown"
+
+def fetch_aeroapi(op_flight):
+    print("Paid API call!")
+    end_time = datetime.now(timezone.utc)
+    start_time = end_time - timedelta(hours=6)
+    start_str = start_time.strftime("%Y-%m-%dT%H:%M:%SZ")
+    end_str = end_time.strftime("%Y-%m-%dT%H:%M:%SZ")
+    full_url = f"{AEROAPI_URL}/flights/{op_flight}?start={start_str}&end={end_str}"
+    print(f"{full_url}")
+    aeroapi_headers = {"x-apikey": "flightaware api key goes here"}
+    response_aeroapi = requests.get(full_url, headers=aeroapi_headers)
+    if response_aeroapi.status_code == 200:
+        data_aeroapi = response_aeroapi.json()
+        flight = data_aeroapi.get("flights",[])
+        dest = flight[0].get("destination").get("city")
+        origin = flight[0].get("origin").get("city")
+        return dest, origin
+    else:
+        print(f"Failed to fetch from AeroAPI. URL: {full_url}")
 
 def haversine_distance(lat1, lon1, lat2, lon2):
+    """Calculate the great-circle distance between two points in miles."""
     R = 3958.8  # Earth radius in miles
     phi1 = math.radians(lat1)
     phi2 = math.radians(lat2)
@@ -71,7 +76,7 @@ def main():
     # Setup MQTT Client
     client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION1, MQTT_CLIENT_ID)
     client.on_connect = on_connect
-    client.username_pw_set(MQTT_USER, MQTT_PASS)
+    client.username_pw_set("mqttuser", "mqtt password goes here")
     
     client.connect(MQTT_BROKER, MQTT_PORT, 60)
     client.loop_start()
@@ -86,11 +91,6 @@ def main():
         while True:
             try:
                 response = requests.get(DUMP1090_URL, timeout=3)
-                response_vr = requests.get(VR_URL)
-                if response_vr.status_code == 200:
-                    data_vr = response_vr.json()
-                    vr_list = data_vr.get("acList", [])
-
                 if response.status_code == 200:
                     data = response.json()
                     aircraft_list = data.get("aircraft", [])
@@ -104,16 +104,6 @@ def main():
                         hex_id = ac.get("hex")
                         flight = ac.get("flight", "Unknown").strip()
                         altitude = ac.get("alt_baro", ac.get("altitude", "unknown"))
-                        for vr_flight in vr_list:
-                            if vr_flight.get("Call") == flight:
-                                ac_from = get_airport(vr_flight.get("From", "None"))
-                                ac_to = get_airport(vr_flight.get("To", "None"))
-                                op = vr_flight.get("Op", "Unknown").strip()
-                                if ac_head != "Unknown":
-                                    if ac_head <= 270 and ac_head >= 90:
-                                        trak = "south"
-                                    else:
-                                        trak = "north"
 
                         # We need both lat and lon coordinates to check distance
                         if ac_lat is not None and ac_lon is not None and altitude <= 10000 and hex_id:
@@ -124,6 +114,13 @@ def main():
                                 
                                 # Send payload if it's a newly entered aircraft
                                 if hex_id not in active_alerts:
+                                    op = fetch_op(flight).strip()
+                                    if op not in ("Private", "Unknown"):
+                                        aeroapi_dest, aeroapi_origin = fetch_aeroapi(flight)
+                                    else:
+                                        aeroapi_dest = "Unknown"
+                                        aeroapi_origin = "Unknown"
+
                                     payload = {
                                         "hex": hex_id,
                                         "flight": flight,
@@ -131,10 +128,10 @@ def main():
                                         "altitude_feet": altitude,
                                         "lat": ac_lat,
                                         "lon": ac_lon,
-                                        "from": ac_from,
-                                        "to": ac_to,
+                                        "from": aeroapi_origin,
+                                        "to": aeroapi_dest,
                                         "op": op,
-                                        "ns": trak,
+                                        "ac_head": ac_head,
                                         "timestamp": time.time()
                                     }
                                     
