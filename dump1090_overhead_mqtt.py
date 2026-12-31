@@ -23,6 +23,21 @@ MQTT_PASSWORD = "password"
 
 POLL_INTERVAL = 5
 
+def check_enabled():
+    headers = {
+        "Authorization": f"Bearer <ha key goes here>",
+        "Content-Type": "application/json",
+    }
+    response = requests.get(f"https://ha_server_goes_here/api/states/automation.speak_planes", headers=headers)
+    response.raise_for_status()
+    data = response.json()
+    is_enabled = data.get("state") == "on"
+    if is_enabled == True:
+        return 1
+    else:
+        return 0
+
+
 def fetch_op(dump_flight):
     response_vr = requests.get(VR_URL)
     if response_vr.status_code == 200:
@@ -35,7 +50,7 @@ def fetch_op(dump_flight):
                 if vr_flight.get("IsCharterFlight") == "true":
                     return "Charter"
                 return vr_flight.get("Op", "Unknown").strip()
-        return "Unknown"
+        return "Unfound"
     else:
         print(f"Failed to fetch VirtualRadar JSON.")
         return "Unknown"
@@ -47,17 +62,20 @@ def fetch_aeroapi(op_flight):
     start_str = start_time.strftime("%Y-%m-%dT%H:%M:%SZ")
     end_str = end_time.strftime("%Y-%m-%dT%H:%M:%SZ")
     full_url = f"{AEROAPI_URL}/flights/{op_flight}?start={start_str}&end={end_str}"
-    print(f"{full_url}")
     aeroapi_headers = {"x-apikey": "aeroapi key goes here"}
     response_aeroapi = requests.get(full_url, headers=aeroapi_headers)
     if response_aeroapi.status_code == 200:
         data_aeroapi = response_aeroapi.json()
         flight = data_aeroapi.get("flights",[])
-        dest = flight[0].get("destination").get("city")
-        origin = flight[0].get("origin").get("city")
-        return dest, origin
+        if flight:
+            dest = flight[0].get("destination").get("city")
+            origin = flight[0].get("origin").get("city")
+            return dest, origin
+        else:
+            return "Unknown", "Unknown"
     else:
         print(f"Failed to fetch from AeroAPI. URL: {full_url}")
+        return "Unknown", "Unknown"
 
 def haversine_distance(lat1, lon1, lat2, lon2):
     """Calculate the great-circle distance between two points in miles."""
@@ -83,7 +101,7 @@ def main():
     client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION1, MQTT_CLIENT_ID)
     client.on_connect = on_connect
     client.username_pw_set(MQTT_USER, MQTT_PASSWORD)
-    
+
     client.connect(MQTT_BROKER, MQTT_PORT, 60)
     client.loop_start()
 
@@ -121,7 +139,8 @@ def main():
                                 # Send payload if it's a newly entered aircraft
                                 if hex_id not in active_alerts:
                                     op = fetch_op(flight).strip()
-                                    if op not in ("Private", "Unknown", "Military", "Charter"):
+                                    enabled = check_enabled()
+                                    if op not in ("Private", "Unknown", "Military", "Charter") and enabled == 1:
                                         aeroapi_dest, aeroapi_origin = fetch_aeroapi(flight)
                                     else:
                                         aeroapi_dest = "Unknown"
